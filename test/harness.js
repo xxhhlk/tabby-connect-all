@@ -27,6 +27,15 @@ class StubSettingsTabProvider {
     getComponentType () { return null }
 }
 class StubTabbyCoreModule {}
+class StubToolbarButtonProvider {}
+class StubNotificationsService {
+    constructor () {
+        this.messages = []
+    }
+    notice (text) { this.messages.push(['notice', text]) }
+    info (text, details) { this.messages.push(['info', text, details]) }
+    error (text, details) { this.messages.push(['error', text, details]) }
+}
 
 const stubs = {
     '@angular/core': { NgModule, Component },
@@ -38,6 +47,8 @@ const stubs = {
         ConfigService: class ConfigService {},
         LogService: class LogService {},
         ConfigProvider: StubConfigProvider,
+        ToolbarButtonProvider: StubToolbarButtonProvider,
+        NotificationsService: StubNotificationsService,
         default: StubTabbyCoreModule,
     },
 }
@@ -55,19 +66,30 @@ const ConnectAllSettingsTabComponent = ConnectAllModule.ConnectAllSettingsTabCom
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-function makeTab ({ type, open = false, fail = false, delay = 30, hasSession = false, savedState = null }) {
+function makeTab ({ type, open = false, fail = false, delay = 30, hasSession = false, stale = false, savedState = null }) {
     const tab = {
         profile: { type },
-        session: hasSession ? { open: true } : null,
+        session: null,
         savedState,
         frontendWrites: [],
         frontend: {
             write (data) { tab.frontendWrites.push(data) },
         },
         initializeCalls: 0,
+        reconnectCalls: 0,
+        destroys: 0,
         startedAt: null,
         activityMarked: false,
         displayActivity () { this.activityMarked = true },
+        async reconnect () {
+            // mirrors ConnectableTerminalTabComponent.reconnect()
+            this.reconnectCalls++
+            if (this.session && typeof this.session.destroy === 'function') {
+                this.session.destroy()
+            }
+            this.session = null
+            await this.initializeSession()
+        },
         async initializeSession () {
             this.initializeCalls++
             this.startedAt = this.startedAt ?? Date.now()
@@ -77,6 +99,13 @@ function makeTab ({ type, open = false, fail = false, delay = 30, hasSession = f
             }
             this.session = { open: true }
         },
+    }
+    if (hasSession) {
+        tab.session = { open: true }
+    }
+    if (stale) {
+        // a session object that outlived its connection
+        tab.session = { open: false, destroy () { tab.destroys++ } }
     }
     return tab
 }
@@ -106,6 +135,15 @@ async function main () {
     assert.strictEqual(tabProvider.getComponentType(), ConnectAllSettingsTabComponent)
     assert.strictEqual(tabProvider.id, 'connect-all')
     assert.strictEqual(tabProvider.title, 'Connect All')
+
+    // --- toolbar button registration ----------------------------------------
+    const toolbarEntry = meta.providers.find(p => p.provide === StubToolbarButtonProvider)
+    assert.ok(toolbarEntry?.multi, 'ToolbarButtonProvider must be registered as a multi provider')
+    assert.strictEqual(
+        ConnectAllModule.ConnectAllToolbarProvider.parameters.length,
+        4,
+        'the toolbar provider needs design:paramtypes too',
+    )
 
     // config defaults provider
     const defaults = new configProviderEntry.useClass().defaults
@@ -267,6 +305,57 @@ async function main () {
     )
     await sleep(200)
     assert.deepStrictEqual(missingSizeTab.size, { columns: 80, rows: 24 }, 'non-numeric sizes fall back')
+
+    // --- toolbar button behaviour -------------------------------------------
+    const notifications = new StubNotificationsService()
+    const live = makeTab({ type: 'ssh', hasSession: true })
+    const down = makeTab({ type: 'ssh', delay: 10 })
+    const staleTab = makeTab({ type: 'ssh', stale: true, delay: 10 })
+    const localTab2 = makeTab({ type: 'local' })
+    const toolbarApp = { tabs: [live, down, staleTab, localTab2] }
+    const toolbarConfig = {
+        store: { connectAll: { types: ['ssh', 'telnet', 'serial'], initialSize: {} } },
+        save: () => undefined,
+    }
+    const toolbar = new toolbarEntry.useClass(toolbarApp, toolbarConfig, log, notifications)
+
+    const buttons = toolbar.provide()
+    assert.strictEqual(buttons.length, 1, 'exactly one toolbar button')
+    const [button] = buttons
+    assert.strictEqual(typeof button.click, 'function')
+    assert.ok(button.icon.includes('<svg'), 'icon must be inline SVG — Tabby renders it as raw HTML')
+    assert.ok(button.weight < 0, 'a negative weight puts the button on the left of the toolbar')
+    assert.ok(button.title, 'the title is the tooltip')
+
+    // A second click while a pass is in flight must not start another pass.
+    await Promise.all([button.click(), button.click()])
+
+    assert.strictEqual(down.session?.open, true, 'a disconnected session must come back')
+    assert.strictEqual(staleTab.session?.open, true, 'a leftover session object must be reconnected')
+    assert.strictEqual(staleTab.reconnectCalls, 1, 'the stale tab goes through reconnect()')
+    assert.strictEqual(staleTab.destroys, 1, 'the stale session must be destroyed, not leaked')
+    assert.strictEqual(live.initializeCalls, 0, 'a connected session must be left alone')
+    assert.strictEqual(live.reconnectCalls, 0)
+    assert.strictEqual(localTab2.initializeCalls, 0, 'types outside the configured list stay untouched')
+
+    assert.strictEqual(notifications.messages.length, 1, 'one pass, one toast')
+    assert.ok(
+        /Reconnected 2 session/.test(notifications.messages[0][1]),
+        `expected a 2-session toast, got: ${notifications.messages[0][1]}`,
+    )
+    console.log('toolbar pass :', notifications.messages[0][1])
+
+    // Nothing to do: a pass over fully connected tabs must say so, not stay silent.
+    notifications.messages.length = 0
+    const idleConfig = { store: { connectAll: { types: ['ssh'], initialSize: {} } } }
+    const idleToolbar = new toolbarEntry.useClass(
+        { tabs: [makeTab({ type: 'ssh', hasSession: true })] }, idleConfig, log, notifications,
+    )
+    await idleToolbar.reconnectAll()
+    assert.ok(
+        /already connected/.test(notifications.messages[0][1]),
+        `expected an "already connected" toast, got: ${notifications.messages[0][1]}`,
+    )
 
     const summary = logs.find(l => typeof l[2] === 'string' && l[2].startsWith('connected '))
     assert.ok(summary, 'expected a summary log line')

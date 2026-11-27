@@ -31,7 +31,8 @@ const { NgModule, Component } = require('@angular/core')
 const { CommonModule } = require('@angular/common')
 const { FormsModule } = require('@angular/forms')
 const tabbyCore = require('tabby-core')
-const { AppService, ConfigService, LogService, ConfigProvider } = tabbyCore
+const { AppService, ConfigService, LogService, ConfigProvider, ToolbarButtonProvider } = tabbyCore
+const NotificationsService = tabbyCore.NotificationsService
 const TabbyCoreModule = tabbyCore.default
 
 // tabby-settings is a builtin plugin, but stay loadable without it: the settings
@@ -111,69 +112,140 @@ async function connectTab (tab, options) {
     if (!profile || !options.types.includes(profile.type)) {
         return 'skipped'
     }
-    if (tab.session) {
+    // Already being connected by another pass (startup vs. the toolbar button).
+    if (tab.__connectAllBusy) {
+        return 'busy'
+    }
+    // An open session is the definition of "connected". A session object that is not
+    // open is a leftover: either the attempt failed (SSHTabComponent.initializeSession()
+    // swallows the error and returns) or a multiplexed session went away. Those are
+    // exactly what the toolbar button is meant to pick up, so do not skip them.
+    if (tab.session && tab.session.open) {
         return 'already-connected'
     }
     if (typeof tab.initializeSession !== 'function') {
         return 'skipped'
     }
 
-    // The PTY size is normally learned from the terminal frontend. A background
-    // tab has no attached frontend yet, so `this.size` is still undefined and
-    // SSHTabComponent would blow up on `this.size.columns` *after* opening the
-    // shell channel — then retry with a second connection. Seed it instead.
-    if (!tab.size) {
-        tab.size = { columns: options.initialSize.columns, rows: options.initialSize.rows }
-    }
-
-    // Flush the saved scrollback now. Tabby would otherwise append it in
-    // onFrontendReady() — i.e. *after* the "Connecting to <host>" line this call
-    // prints and after the live output, which reverses the order you see when
-    // connecting from an active tab. Writing it up front keeps the stock order:
-    // history -> Connecting -> live output.
-    if (tab.savedState && tab.frontend) {
-        try {
-            tab.frontend.write(tab.savedState)
-            tab.savedState = null
-        } catch (e) { /* keep the state if the frontend refuses it */ }
-    }
-
-    // Consume exactly one initializeSession() call — the one Tabby makes when the
-    // tab is first activated. Without this, activating the tab would open a second
-    // connection and orphan the one created here.
-    const original = tab.initializeSession
-    tab.initializeSession = async function () {
-        if (this.__connectAllArmed) {
-            this.__connectAllArmed = false
-            return
+    tab.__connectAllBusy = true
+    try {
+        // The PTY size is normally learned from the terminal frontend. A background
+        // tab has no attached frontend yet, so `this.size` is still undefined and
+        // SSHTabComponent would blow up on `this.size.columns` *after* opening the
+        // shell channel — then retry with a second connection. Seed it instead.
+        if (!tab.size) {
+            tab.size = { columns: options.initialSize.columns, rows: options.initialSize.rows }
         }
-        return original.call(this)
-    }
 
-    await original.call(tab)
-
-    if (tab.session && tab.session.open) {
-        tab.__connectAllArmed = true
-
-        // Light up the tab header's activity marker (the 2px line at the bottom of
-        // the tab, .activity-indicator in tabHeader.component.scss).
-        //
-        // Tabby only ever calls displayActivity() from binaryOutput$, and a
-        // background session's output is held in BaseSession.initialDataBuffer
-        // until releaseInitialDataBuffer() runs on the first onFrontendReady() —
-        // so a tab connected here would otherwise stay unmarked until the user
-        // happens to click it. Marking it is also semantically right: the session
-        // *has* produced output (banner, prompt) that the user has not looked at.
-        // It clears on its own when the tab gets focused (AppService calls
-        // clearActivity()), or via the tab context menu.
-        if (options.markActivity && typeof tab.displayActivity === 'function') {
+        // Flush the saved scrollback now. Tabby would otherwise append it in
+        // onFrontendReady() — i.e. *after* the "Connecting to <host>" line this call
+        // prints and after the live output, which reverses the order you see when
+        // connecting from an active tab. Writing it up front keeps the stock order:
+        // history -> Connecting -> live output.
+        if (tab.savedState && tab.frontend) {
             try {
-                tab.displayActivity()
-            } catch (e) { /* marker is cosmetic */ }
+                tab.frontend.write(tab.savedState)
+                tab.savedState = null
+            } catch (e) { /* keep the state if the frontend refuses it */ }
         }
-        return 'connected'
+
+        // Consume exactly one initializeSession() call — the one Tabby makes when the
+        // tab is first activated. Without this, activating the tab would open a second
+        // connection and orphan the one created here.
+        //
+        // Installed once per tab and kept on `__connectAllOriginal`: a second pass (the
+        // toolbar button) must call the real method, not stack another wrapper, and must
+        // not be swallowed by the arming flag.
+        if (!tab.__connectAllOriginal) {
+            const original = tab.initializeSession
+            tab.__connectAllOriginal = original
+            tab.initializeSession = async function () {
+                if (this.__connectAllArmed) {
+                    this.__connectAllArmed = false
+                    return
+                }
+                return original.call(this)
+            }
+        }
+
+        if (tab.session) {
+            // Not open (checked above), so tear it down before opening a new one or the
+            // old connection leaks. Tabby's own reconnect() does destroy + re-initialize.
+            // Disarm first: reconnect() goes through initializeSession(), and the arming
+            // flag would otherwise swallow it and silently do nothing.
+            const wasArmed = !!tab.__connectAllArmed
+            tab.__connectAllArmed = false
+            try {
+                if (typeof tab.reconnect === 'function') {
+                    await tab.reconnect()
+                } else {
+                    try {
+                        tab.session.destroy()
+                    } catch (e) { /* already gone */ }
+                    tab.session = null
+                    await tab.__connectAllOriginal.call(tab)
+                }
+            } finally {
+                // Re-arm only if this tab had never been activated, so its eventual
+                // activation cannot open a second connection.
+                tab.__connectAllArmed = wasArmed && !!(tab.session && tab.session.open)
+            }
+        } else {
+            await tab.__connectAllOriginal.call(tab)
+        }
+
+        if (tab.session && tab.session.open) {
+            tab.__connectAllArmed = true
+
+            // Light up the tab header's activity marker (the 2px line at the bottom of
+            // the tab, .activity-indicator in tabHeader.component.scss).
+            //
+            // Tabby only ever calls displayActivity() from binaryOutput$, and a
+            // background session's output is held in BaseSession.initialDataBuffer
+            // until releaseInitialDataBuffer() runs on the first onFrontendReady() —
+            // so a tab connected here would otherwise stay unmarked until the user
+            // happens to click it. Marking it is also semantically right: the session
+            // *has* produced output (banner, prompt) that the user has not looked at.
+            // It clears on its own when the tab gets focused (AppService calls
+            // clearActivity()), or via the tab context menu.
+            if (options.markActivity && typeof tab.displayActivity === 'function') {
+                try {
+                    tab.displayActivity()
+                } catch (e) { /* marker is cosmetic */ }
+            }
+            return 'connected'
+        }
+        return 'failed'
+    } finally {
+        tab.__connectAllBusy = false
     }
-    return 'failed'
+}
+
+/**
+ * One pass over every restorable tab, all at once. Shared by the startup pass and the
+ * toolbar button so both behave identically.
+ */
+async function runPass (app, options, logger) {
+    const targets = collectTabs(app)
+        .filter(tab => tab && tab.profile && options.types.includes(tab.profile.type))
+    if (!targets.length) {
+        return { total: 0, counts: {} }
+    }
+
+    const started = Date.now()
+    const results = await Promise.allSettled(targets.map(tab => connectTab(tab, options)))
+
+    const counts = {}
+    for (const result of results) {
+        const key = result.status === 'fulfilled' ? result.value : 'error'
+        counts[key] = (counts[key] || 0) + 1
+    }
+    logger.info(
+        `connected ${counts['connected'] || 0}/${targets.length} session(s) ` +
+        `in ${Date.now() - started}ms`,
+        counts,
+    )
+    return { total: targets.length, counts }
 }
 
 /**
@@ -350,6 +422,89 @@ class ConnectAllSettingsTabProvider extends SettingsTabProvider {
     }
 }
 
+// A reconnect arrow. Tabby renders toolbar icons as raw HTML (sanitizeIcon), so an
+// inline <svg> with currentColor inherits the theme and needs no asset path.
+const RECONNECT_ICON = [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"',
+    ' fill="none" stroke="currentColor" stroke-width="1.5"',
+    ' stroke-linecap="round" stroke-linejoin="round">',
+    '<path d="M13.4 8a5.4 5.4 0 1 1-1.58-3.82"/>',
+    '<path d="M13.4 2.6v3.2h-3.2"/>',
+    '</svg>',
+].join('')
+
+/**
+ * Toolbar button: bring up every session that is not connected, and touch nothing else.
+ *
+ * Registered as a multi ToolbarButtonProvider, so Command.fromToolbarButton() turns it
+ * into a Command with locations [StartPage, LeftToolbar] — i.e. it appears in the title
+ * bar *and* in the command list on the start page.
+ */
+class ConnectAllToolbarProvider extends ToolbarButtonProvider {
+    constructor (app, config, log, notifications) {
+        super()
+        this.app = app
+        this.config = config
+        this.log = log
+        this.notifications = notifications
+        this.running = false
+    }
+
+    provide () {
+        return [{
+            weight: -10, // negative = left side of the toolbar
+            title: 'Reconnect all sessions',
+            icon: RECONNECT_ICON,
+            click: () => this.reconnectAll(),
+        }]
+    }
+
+    async reconnectAll () {
+        // A second click while a pass is in flight would only queue more work on tabs
+        // that are already being connected.
+        if (this.running) {
+            return
+        }
+        this.running = true
+
+        const logger = this.log.create('connect-all')
+        try {
+            const { total, counts } = await runPass(this.app, readOptions(this.config), logger)
+            const connected = counts['connected'] || 0
+            const failed = counts['error'] || 0
+            let message
+            if (!total) {
+                message = 'No sessions to reconnect'
+            } else if (connected) {
+                message = `Reconnected ${connected} session(s)` + (failed ? `, ${failed} failed` : '')
+            } else if (failed) {
+                message = `Reconnect failed for ${failed} session(s)`
+            } else {
+                message = 'All sessions are already connected'
+            }
+            this.notify(message, failed > 0)
+        } catch (error) {
+            logger.error('manual pass failed', error)
+            this.notify('Reconnect failed', true)
+        } finally {
+            this.running = false
+        }
+    }
+
+    notify (message, isError) {
+        if (!this.notifications) {
+            return
+        }
+        try {
+            if (isError) {
+                this.notifications.error(message)
+            } else {
+                this.notifications.notice(message)
+            }
+        } catch (e) { /* a toast is cosmetic */ }
+    }
+}
+
 class ConnectAllModule {
     constructor (app, config, log) {
         const logger = log.create('connect-all')
@@ -368,26 +523,10 @@ class ConnectAllModule {
             }
             await sleep(options.delayMs)
 
-            const targets = collectTabs(app)
-                .filter(tab => tab && tab.profile && options.types.includes(tab.profile.type))
-            if (!targets.length) {
+            const { total } = await runPass(app, options, logger)
+            if (!total) {
                 logger.info('nothing to connect')
-                return
             }
-
-            const started = Date.now()
-            const results = await Promise.allSettled(targets.map(tab => connectTab(tab, options)))
-
-            const counts = {}
-            for (const result of results) {
-                const key = result.status === 'fulfilled' ? result.value : 'error'
-                counts[key] = (counts[key] || 0) + 1
-            }
-            logger.info(
-                `connected ${counts['connected'] || 0}/${targets.length} session(s) ` +
-                `in ${Date.now() - started}ms`,
-                counts,
-            )
         }).catch(error => logger.error('startup pass failed', error))
     }
 }
@@ -402,6 +541,19 @@ try {
 } catch (e) { /* metadata is best-effort */ }
 ConnectAllModule.parameters = PARAMTYPES
 
+// Same story for the toolbar provider. NotificationsService is optional so the plugin
+// keeps loading on a Tabby build that moved or dropped it.
+const TOOLBAR_PARAMTYPES = [AppService, ConfigService, LogService]
+if (NotificationsService) {
+    TOOLBAR_PARAMTYPES.push(NotificationsService)
+}
+try {
+    if (typeof Reflect !== 'undefined' && typeof Reflect.defineMetadata === 'function') {
+        Reflect.defineMetadata('design:paramtypes', TOOLBAR_PARAMTYPES, ConnectAllToolbarProvider)
+    }
+} catch (e) { /* metadata is best-effort */ }
+ConnectAllToolbarProvider.parameters = TOOLBAR_PARAMTYPES
+
 const imports = [CommonModule, FormsModule]
 if (TabbyCoreModule) {
     // brings in <toggle>, the translate pipe and the CDK drop directives that
@@ -415,6 +567,9 @@ const providers = [
 if (SettingsTabProvider) {
     providers.push({ provide: SettingsTabProvider, useClass: ConnectAllSettingsTabProvider, multi: true })
 }
+if (ToolbarButtonProvider) {
+    providers.push({ provide: ToolbarButtonProvider, useClass: ConnectAllToolbarProvider, multi: true })
+}
 
 NgModule({
     imports,
@@ -426,3 +581,4 @@ module.exports = ConnectAllModule
 module.exports.default = ConnectAllModule
 module.exports.ConnectAllModule = ConnectAllModule
 module.exports.ConnectAllSettingsTabComponent = ConnectAllSettingsTabComponent
+module.exports.ConnectAllToolbarProvider = ConnectAllToolbarProvider

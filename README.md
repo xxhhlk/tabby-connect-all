@@ -10,6 +10,7 @@ A Tabby plugin that **connects every restored session in the background on start
 - Works with sessions inside split panes
 - Output produced while a tab sits in the background is buffered by Tabby and flushed the moment you open the tab — **nothing is lost**, and you don't miss the login banner or prompt
 - The tab header's activity marker (the 2 px line at the bottom of the tab) is lit up on the sessions that came up, so you can see at a glance which ones are live
+- A **toolbar button** to run the same pass on demand — for when the network came back after a sleep or a Wi-Fi switch
 - Configurable from the GUI (**Settings → Connect All**) or from the config file: delay, session types, initial PTY size, activity marker
 
 ## Installation
@@ -90,6 +91,16 @@ Note the order: `stty size` prints **rows first**, while the GUI asks for **colu
 
 If you open `config.yaml` and see `initialSize: {}` while the GUI shows 80 × 24, that is normal. `ConfigProxy.__cleanup()` deletes any key whose value equals its default before writing, so a value that has never been changed is simply absent from the file; the proxy still returns the default when you read it.
 
+### Toolbar button
+
+A reconnect arrow sits on the **left of the title bar** (and, because Tabby derives both from the same button, in the command list on the start page). Clicking it runs the same pass as startup, immediately:
+
+- **Only sessions that are not up are touched.** "Not up" means the tab has no session, or has a session that is not `open` — a failed attempt, or one that outlived its connection. A leftover session is torn down first via Tabby's own `reconnect()` (destroy → re-initialize), so it is not leaked.
+- **Everything else is left alone.** Connected tabs, tabs of profile types not in `types`, and tabs already being connected by a pass in flight are skipped.
+- **It ignores `enabled`.** That switch gates the startup pass only; the button is a deliberate action.
+- A toast reports the outcome — `Reconnected 2 session(s)`, `All sessions are already connected`, and so on — so a click that has nothing to do does not look broken.
+
+
 ### About the marker at the bottom of the tab
 
 That line is `.activity-indicator` (`tabHeader.component.scss`: `bottom: 4px; left: 10px; right: 10px; height: 2px`, coloured `var(--bs-body-color)` at `opacity: .2`). It means *this tab has output you haven't looked at*.
@@ -111,7 +122,7 @@ Four things had to be handled, and they are the reason this plugin exists rather
 | `setupOneSession()` immediately writes `Connecting to <host>` to the frontend, while the saved scrollback is only appended later by `onFrontendReady()` — the terminal would show *Connecting → history → live output* | Write `savedState` into the frontend and clear it before connecting, restoring *history → Connecting → live output* |
 | A tab connected in the background shows no activity marker, because the marker is driven by output that is still buffered | Call `tab.displayActivity()` after a successful connect |
 
-The plugin is a plain CommonJS Angular module — no build step. Since there is no TypeScript compiler to emit `design:paramtypes`, the constructor metadata is declared by hand with `Reflect.defineMetadata` (plus the static `parameters` form). The settings tab is a component with an inline template declared in the plugin's own `NgModule`, which registers a `SettingsTabProvider` (`tabby-settings`) and a `ConfigProvider` (`tabby-core`) so the defaults show up in the config file. `xterm.open()` is deliberately never called: it has no re-entrancy guard, so attaching a frontend twice would append a second terminal element.
+The plugin is a plain CommonJS Angular module — no build step. Since there is no TypeScript compiler to emit `design:paramtypes`, the constructor metadata is declared by hand with `Reflect.defineMetadata` (plus the static `parameters` form). The settings tab is a component with an inline template declared in the plugin's own `NgModule`, which registers a `SettingsTabProvider` (`tabby-settings`) and a `ConfigProvider` (`tabby-core`) so the defaults show up in the config file, plus a `ToolbarButtonProvider` (`tabby-core`) for the button — `Command.fromToolbarButton()` turns that single provider into both a toolbar location and a start-page command entry. `xterm.open()` is deliberately never called: it has no re-entrancy guard, so attaching a frontend twice would append a second terminal element.
 
 ## Testing
 
@@ -119,11 +130,12 @@ The plugin is a plain CommonJS Angular module — no build step. Since there is 
 npm test
 ```
 
-The harness stubs `@angular/core`, `@angular/common` and `tabby-core` through `Module._load` and drives the module constructor with fake tabs. It asserts type filtering, split-pane flattening, concurrent start (measured spread of 0 ms), PTY size seeding and clamping, scrollback pre-write, the failure path, activity marking, and that exactly one `initializeSession()` call is swallowed on activation while a later reconnect still goes through.
+The harness stubs `@angular/core`, `@angular/common` and `tabby-core` through `Module._load` and drives the module constructor with fake tabs. It asserts type filtering, split-pane flattening, concurrent start (measured spread of 0 ms), PTY size seeding and clamping, scrollback pre-write, the failure path, activity marking, and that exactly one `initializeSession()` call is swallowed on activation while a later reconnect still goes through. For the toolbar button it asserts the provider registration and DI metadata, that a second click during a pass is a no-op, that a leftover session is destroyed exactly once and reconnected, that connected tabs and filtered-out types are untouched, and that the toast reports the right count.
 
 ## Limitations
 
-- Startup only — tabs opened later behave normally.
+- The startup pass only covers restored tabs — tabs opened later behave normally.
+- The toolbar button reconnects whatever the `types` setting selects, so local shells are not restarted unless `local` is ticked in Settings → Connect All.
 - Sessions whose credentials are not stored will stop at the password prompt in the background.
 - Very many sessions (dozens) will open that many connections at once; raise `delayMs` or narrow `types` if your network or bastion does not like it.
 
