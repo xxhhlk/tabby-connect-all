@@ -13,6 +13,9 @@ const Module = require('module')
 
 const NgModule = meta => cls => { cls.__ngModuleMeta = meta; return cls }
 const Component = meta => cls => { cls.__componentMeta = meta; return cls }
+// Applying this is what gives a bare useClass provider a ɵfac; without it Angular only
+// sees the constructor arity and throws NG0204 at bootstrap.
+const Injectable = () => cls => { cls.__injectable = true; return cls }
 
 class StubConfigProvider {
     constructor () {
@@ -38,7 +41,7 @@ class StubNotificationsService {
 }
 
 const stubs = {
-    '@angular/core': { NgModule, Component },
+    '@angular/core': { NgModule, Component, Injectable },
     '@angular/common': { CommonModule: class CommonModule {} },
     '@angular/forms': { FormsModule: class FormsModule {} },
     'tabby-settings': { SettingsTabProvider: StubSettingsTabProvider },
@@ -143,6 +146,15 @@ async function main () {
         ConnectAllModule.ConnectAllToolbarProvider.parameters.length,
         4,
         'the toolbar provider needs design:paramtypes too',
+    )
+    // Regression guard: CommandService injects ToolbarButtonProvider[] during bootstrap,
+    // so this class is constructed before anything else runs. A bare class with a
+    // non-zero constructor arity and no @Injectable() has no ɵfac, and Angular throws
+    // NG0204 ("Can't resolve all parameters"), taking the whole app down.
+    assert.strictEqual(
+        ConnectAllModule.ConnectAllToolbarProvider.__injectable,
+        true,
+        'a useClass provider with parameters must carry @Injectable()',
     )
 
     // config defaults provider

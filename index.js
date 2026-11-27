@@ -27,7 +27,7 @@
  */
 'use strict'
 
-const { NgModule, Component } = require('@angular/core')
+const { NgModule, Component, Injectable } = require('@angular/core')
 const { CommonModule } = require('@angular/common')
 const { FormsModule } = require('@angular/forms')
 const tabbyCore = require('tabby-core')
@@ -553,6 +553,14 @@ try {
     }
 } catch (e) { /* metadata is best-effort */ }
 ConnectAllToolbarProvider.parameters = TOOLBAR_PARAMTYPES
+
+// A bare class used with `useClass` gets no factory: Angular falls back to
+// getUndecoratedInjectableFactory(), which only looks at the constructor's parameter
+// count and throws RuntimeError 204 ("Can't resolve all parameters") when it is not
+// zero. @Injectable() compiles a ɵfac from the design:paramtypes set above, so it has
+// to be applied *after* that call. CommandService injects ToolbarButtonProvider[] while
+// bootstrapping, so without this the whole app fails to start.
+Injectable()(ConnectAllToolbarProvider)
 
 const imports = [CommonModule, FormsModule]
 if (TabbyCoreModule) {
