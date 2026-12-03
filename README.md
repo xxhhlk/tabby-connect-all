@@ -109,6 +109,20 @@ Tabby only calls `displayActivity()` from the `binaryOutput$` subscription, and 
 
 It clears itself when you focus the tab (`AppService` calls `clearActivity()`), and can be cleared manually from the tab context menu. Set `markActivity: false` to opt out.
 
+### About "Press any key to reconnect"
+
+When a session ends, `ConnectableTerminalTabComponent.onSessionDestroyed()` calls `offerReconnection()`, which writes that line and subscribes with `input$.pipe(first())`:
+
+```js
+this.input$.pipe(first()).subscribe(() => {
+    if (!this.session?.open && this.reconnectOffered) { this.reconnect() }
+})
+```
+
+That subscription is spent after the **first** keystroke, and `reconnectOffered` stays `true`, so `offerReconnection()` never subscribes again. So `reconnect()` → `initializeSession()` must get through — one swallowed call there and the tab is dead to the keyboard permanently, with no way back except the context menu or restarting Tabby.
+
+The plugin therefore swallows an activation-time `initializeSession()` **only while the background session it just opened is still `open`**, and only for tabs that have never been attached (`frontendIsReady === false`). Everything that tears the session down first — this key-press reconnect, the toolbar button, manual *Reconnect* — passes straight through.
+
 ## How it works
 
 After `config.ready$` and once `app.tabs` is populated, the plugin walks the tab list (flattening `SplitTabComponent` containers with `getAllTabs()`) and calls `initializeSession()` on every connectable session that isn't up yet, all in parallel via `Promise.allSettled()`.
@@ -118,7 +132,7 @@ Four things had to be handled, and they are the reason this plugin exists rather
 | Problem | Handling |
 |---|---|
 | `tab.size` is `undefined` until the frontend emits its first resize, and `SSHTabComponent` reads `this.size.columns` *after* `await session.start()` — so the call throws once the shell channel is already open, Tabby retries with a second connection, and the first one leaks | Seed `tab.size` before connecting |
-| Activating a tab runs `onFrontendReady()` → `initializeSession()` again, opening a **second** connection and orphaning the background one | Wrap the instance's `initializeSession` with a consume-once flag so the activation-time call is swallowed; manual *Reconnect* still works |
+| Activating a tab runs `onFrontendReady()` → `initializeSession()` again, opening a **second** connection and orphaning the background one | Wrap the instance's `initializeSession` with a consume-once flag so the activation-time call is swallowed — but only for never-attached tabs (`frontendIsReady === false`) and only while the session we opened is still `open`, so a real reconnect is never eaten |
 | `setupOneSession()` immediately writes `Connecting to <host>` to the frontend, while the saved scrollback is only appended later by `onFrontendReady()` — the terminal would show *Connecting → history → live output* | Write `savedState` into the frontend and clear it before connecting, restoring *history → Connecting → live output* |
 | A tab connected in the background shows no activity marker, because the marker is driven by output that is still buffered | Call `tab.displayActivity()` after a successful connect |
 
@@ -130,7 +144,7 @@ The plugin is a plain CommonJS Angular module — no build step. Since there is 
 npm test
 ```
 
-The harness stubs `@angular/core`, `@angular/common` and `tabby-core` through `Module._load` and drives the module constructor with fake tabs. It asserts type filtering, split-pane flattening, concurrent start (measured spread of 0 ms), PTY size seeding and clamping, scrollback pre-write, the failure path, activity marking, and that exactly one `initializeSession()` call is swallowed on activation while a later reconnect still goes through. For the toolbar button it asserts the provider registration and DI metadata, that a second click during a pass is a no-op, that a leftover session is destroyed exactly once and reconnected, that connected tabs and filtered-out types are untouched, and that the toast reports the right count.
+The harness stubs `@angular/core`, `@angular/common` and `tabby-core` through `Module._load` and drives the module constructor with fake tabs. It asserts type filtering, split-pane flattening, concurrent start (measured spread of 0 ms), PTY size seeding and clamping, scrollback pre-write, the failure path, activity marking, and that exactly one `initializeSession()` call is swallowed on activation while a later reconnect still goes through. For the toolbar button it asserts the provider registration and DI metadata, that a second click during a pass is a no-op, that a leftover session is destroyed exactly once and reconnected, that connected tabs and filtered-out types are untouched, and that the toast reports the right count. It also reproduces the "Press any key to reconnect" path (`reconnect()` → `destroy()` → `initializeSession()`) after a manual pass and asserts the call is not swallowed, that an already-attached tab is never armed, and that activating a tab whose background session has already died really connects it. Both guards are verified by mutation: reverting either one fails the suite.
 
 ## Limitations
 

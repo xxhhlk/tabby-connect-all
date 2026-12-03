@@ -69,11 +69,25 @@ const ConnectAllSettingsTabComponent = ConnectAllModule.ConnectAllSettingsTabCom
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-function makeTab ({ type, open = false, fail = false, delay = 30, hasSession = false, stale = false, savedState = null }) {
+function makeSession (tab) {
+    return {
+        open: true,
+        destroy () {
+            // mirrors BaseSession.destroy(): open flips to false synchronously, before
+            // any await, so a reconnect() that destroys first is visible to us
+            this.open = false
+            tab.destroys++
+        },
+    }
+}
+
+function makeTab ({ type, open = false, fail = false, delay = 30, hasSession = false, stale = false, savedState = null, ready = false }) {
     const tab = {
         profile: { type },
         session: null,
         savedState,
+        // set by onFrontendReady() once the frontend has been attached for the first time
+        frontendIsReady: ready,
         frontendWrites: [],
         frontend: {
             write (data) { tab.frontendWrites.push(data) },
@@ -90,7 +104,6 @@ function makeTab ({ type, open = false, fail = false, delay = 30, hasSession = f
             if (this.session && typeof this.session.destroy === 'function') {
                 this.session.destroy()
             }
-            this.session = null
             await this.initializeSession()
         },
         async initializeSession () {
@@ -100,15 +113,16 @@ function makeTab ({ type, open = false, fail = false, delay = 30, hasSession = f
             if (fail) {
                 throw new Error('boom')
             }
-            this.session = { open: true }
+            this.session = makeSession(this)
         },
     }
     if (hasSession) {
-        tab.session = { open: true }
+        tab.session = makeSession(tab)
     }
     if (stale) {
         // a session object that outlived its connection
-        tab.session = { open: false, destroy () { tab.destroys++ } }
+        tab.session = makeSession(tab)
+        tab.session.open = false
     }
     return tab
 }
@@ -256,6 +270,69 @@ async function main () {
 
     // the failing tab must stay un-armed so activating it retries normally
     assert.strictEqual(sshFailing.__connectAllArmed, undefined)
+
+    // --- "Press any key to reconnect" must keep working --------------------
+    //
+    // Tabby offers a reconnect like this (ConnectableTerminalTabComponent):
+    //   onSessionDestroyed() -> offerReconnection() -> write("Press any key to reconnect")
+    //   -> input$.pipe(first()) -> session is not open -> reconnect()
+    //   -> session.destroy() -> initializeSession()
+    // The input$ subscription is spent after that single key press, and reconnectOffered
+    // stays true, so offerReconnection() will never subscribe again. If our wrapper eats
+    // that initializeSession() the tab is dead to the keyboard permanently.
+    const keyNotifications = new StubNotificationsService()
+    const seenTab = makeTab({ type: 'ssh', hasSession: true, ready: true })
+    const sse = new toolbarEntry.useClass(
+        { tabs: [seenTab] },
+        { store: { connectAll: { types: ['ssh'], initialSize: {} } } }, log, keyNotifications,
+    )
+
+    // A tab that has already been attached can never re-run onFrontendReady(), so a
+    // manual pass must not arm it.
+    seenTab.session.destroy()
+    seenTab.reconnectOffered = true
+    await sse.reconnectAll()
+    assert.strictEqual(seenTab.session?.open, true, 'manual pass must revive a dropped tab')
+    assert.strictEqual(seenTab.__connectAllArmed, false, 'an already-attached tab must never be armed')
+
+    // Now drop it again and press any key.
+    seenTab.session.destroy()
+    seenTab.reconnectOffered = true
+    const beforeKey = seenTab.initializeCalls
+    await seenTab.reconnect()
+    assert.strictEqual(
+        seenTab.initializeCalls, beforeKey + 1,
+        '"Press any key to reconnect" must reach the real initializeSession()',
+    )
+    assert.strictEqual(seenTab.session?.open, true, 'the key-press reconnect must actually connect')
+
+    // A background tab (never attached) is armed so its first activation does not open a
+    // second connection — and that swallow must not leak past the activation.
+    const bgTab = makeTab({ type: 'ssh', delay: 5 })
+    await new toolbarEntry.useClass(
+        { tabs: [bgTab] }, { store: { connectAll: { types: ['ssh'], initialSize: {} } } }, log, keyNotifications,
+    ).reconnectAll()
+    assert.strictEqual(bgTab.__connectAllArmed, true, 'a never-attached tab is armed')
+    await bgTab.initializeSession() // onFrontendReady() -> initializeSession()
+    assert.strictEqual(bgTab.initializeCalls, 1, 'the first activation call is swallowed')
+    bgTab.frontendIsReady = true // super.onFrontendReady() runs right after
+    bgTab.session.destroy()
+    await bgTab.reconnect()
+    assert.strictEqual(bgTab.session?.open, true, 'key-press reconnect works after activation too')
+
+    // If the background session dies before the tab was ever looked at, activation must
+    // really connect — the armed flag may not swallow it just because it is set.
+    const droppedBg = makeTab({ type: 'ssh', delay: 5 })
+    await new toolbarEntry.useClass(
+        { tabs: [droppedBg] }, { store: { connectAll: { types: ['ssh'], initialSize: {} } } }, log, keyNotifications,
+    ).reconnectAll()
+    assert.strictEqual(droppedBg.__connectAllArmed, true)
+    droppedBg.session.destroy()
+    await droppedBg.initializeSession()
+    assert.strictEqual(
+        droppedBg.session?.open, true,
+        'activating a tab whose background session already died must connect it',
+    )
 
     // tab-header activity marker: only for sessions that actually came up
     assert.strictEqual(sshA.activityMarked, true, 'connected tab must show the activity marker')

@@ -153,6 +153,15 @@ async function connectTab (tab, options) {
         // tab is first activated. Without this, activating the tab would open a second
         // connection and orphan the one created here.
         //
+        // The swallow is conditional on the session we just opened still being the live
+        // one. Anything that tears the session down first — AppService's reconnect(),
+        // including the one behind "Press any key to reconnect" — must pass through
+        // untouched. Swallowing that one is unrecoverable: ConnectableTerminalTabComponent
+        // .offerReconnection() subscribes with input$.pipe(first()) and calls reconnect(),
+        // whose initializeSession() call would be eaten here; the input$ listener is
+        // already spent and reconnectOffered stays true, so offerReconnection() never
+        // re-arms it either. The tab is then dead to the keyboard for good.
+        //
         // Installed once per tab and kept on `__connectAllOriginal`: a second pass (the
         // toolbar button) must call the real method, not stack another wrapper, and must
         // not be swallowed by the arming flag.
@@ -160,8 +169,9 @@ async function connectTab (tab, options) {
             const original = tab.initializeSession
             tab.__connectAllOriginal = original
             tab.initializeSession = async function () {
-                if (this.__connectAllArmed) {
-                    this.__connectAllArmed = false
+                const armed = this.__connectAllArmed
+                this.__connectAllArmed = false
+                if (armed && this.session && this.session.open) {
                     return
                 }
                 return original.call(this)
@@ -186,16 +196,22 @@ async function connectTab (tab, options) {
                     await tab.__connectAllOriginal.call(tab)
                 }
             } finally {
-                // Re-arm only if this tab had never been activated, so its eventual
-                // activation cannot open a second connection.
-                tab.__connectAllArmed = wasArmed && !!(tab.session && tab.session.open)
+                // Re-arm only if this tab had never been activated and the retry actually
+                // came up, so its eventual activation cannot open a second connection.
+                tab.__connectAllArmed = wasArmed && !tab.frontendIsReady &&
+                    !!(tab.session && tab.session.open)
             }
         } else {
             await tab.__connectAllOriginal.call(tab)
         }
 
         if (tab.session && tab.session.open) {
-            tab.__connectAllArmed = true
+            // Arm only while the tab has never been attached. frontendIsReady is set by
+            // onFrontendReady(), which is the very callback the wrapper exists to swallow,
+            // so it is still false at that moment and true from then on. A tab the user
+            // has already looked at will never run onFrontendReady() again — arming it
+            // would only leave a loaded gun pointed at the next legitimate reconnect.
+            tab.__connectAllArmed = !tab.frontendIsReady
 
             // Light up the tab header's activity marker (the 2px line at the bottom of
             // the tab, .activity-indicator in tabHeader.component.scss).
