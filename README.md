@@ -155,4 +155,4 @@ The harness stubs `@angular/core`, `@angular/common` and `tabby-core` through `M
 
 ## License
 
-MIT
+MITNC-1.0 — see [LICENSE](LICENSE).
