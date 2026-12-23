@@ -24,7 +24,7 @@
     "test": "node test/harness.js"
   },
   "author": "xxhhlk",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xxhhlk/tabby-connect-all.git"
