@@ -1,5 +1,9 @@
 # tabby-connect-all
 
+<!-- no-claude-badge:start -->
+[![Anthropic Claude: Opted Out](https://img.shields.io/badge/Anthropic_Claude-Opted_Out-dc2626.svg)](./CLAUDE.md)
+<!-- no-claude-badge:end -->
+
 A Tabby plugin that **connects every restored session in the background on startup**, instead of waiting for you to click each tab.
 
 > Tabby's built-in *Restore terminal tabs on app start* (`recoverTabs`) only rebuilds the tabs. The connection itself is made from the terminal frontend's `onFrontendReady()`, and an inactive tab never attaches its frontend — so with 10 saved sessions you click 10 times and watch 10 banners scroll by. This plugin does it all at once, before you look.
